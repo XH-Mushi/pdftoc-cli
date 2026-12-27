@@ -9,11 +9,12 @@ import pymupdf
 from pdftoc.errors import PdftocError
 from pdftoc.headings import extract_headings
 from pdftoc.locate import fill_missing_y
-from pdftoc.models import OffsetRule, TocDocument, TocEntry
+from pdftoc.models import OffsetRule, TextLine, TocDocument, TocEntry
 from pdftoc.pdfio import snapshot_outline
 from pdftoc.printed import (
     apply_printed_mapping,
     detect_offsets,
+    detect_printed_toc_pages,
     parse_printed_toc,
     printed_toc_confidence,
 )
@@ -38,11 +39,20 @@ def extract_toc(
             raise PdftocError("PDF has no bookmarks to export")
         return TocDocument(entries=entries, page_numbering="pdf")
 
-    printed_entries = parse_printed_toc(doc)
+    page_cache: dict[int, list[TextLine]] = {}
+
+    if method == "headings":
+        heading_entries = extract_headings(doc, cache=page_cache)
+        if not heading_entries:
+            raise PdftocError("no heading candidates detected")
+        return TocDocument(entries=heading_entries, page_numbering="pdf")
+
+    toc_pages = detect_printed_toc_pages(doc, cache=page_cache)
+    printed_entries = parse_printed_toc(doc, toc_pages=toc_pages, cache=page_cache) if toc_pages else []
     rules: list[OffsetRule] = []
     mapped: list[tuple[TocEntry, int]] = []
     if printed_entries:
-        rules, mapped = detect_offsets(doc, printed_entries)
+        rules, mapped = detect_offsets(doc, printed_entries, toc_pages=toc_pages, cache=page_cache)
     confidence = printed_toc_confidence(printed_entries, mapped)
 
     if method == "printed":
@@ -51,17 +61,12 @@ def extract_toc(
         resolved = apply_printed_mapping(doc, printed_entries, mapped, rules)
         return TocDocument(entries=resolved, offset_rules=rules, page_numbering="pdf")
 
-    heading_entries = extract_headings(doc) if method in {"auto", "headings"} else []
-
-    if method == "headings":
-        if not heading_entries:
-            raise PdftocError("no heading candidates detected")
-        return TocDocument(entries=heading_entries, page_numbering="pdf")
-
-    # auto
+    # auto: prefer printed TOC when confident without scanning all pages for headings
     if confidence >= 0.5 and printed_entries:
         resolved = apply_printed_mapping(doc, printed_entries, mapped, rules)
         return TocDocument(entries=resolved, offset_rules=rules, page_numbering="pdf")
+
+    heading_entries = extract_headings(doc, cache=page_cache)
     if heading_entries:
         return TocDocument(entries=heading_entries, page_numbering="pdf")
     if printed_entries:

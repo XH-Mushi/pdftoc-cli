@@ -8,7 +8,14 @@ from pdftoc.models import TextLine
 from pdftoc.textutil import normalize_space
 
 
-def iter_page_lines(page: pymupdf.Page, page_index: int) -> list[TextLine]:
+def iter_page_lines(
+    page: pymupdf.Page,
+    page_index: int,
+    *,
+    cache: dict[int, list[TextLine]] | None = None,
+) -> list[TextLine]:
+    if cache is not None and page_index in cache:
+        return cache[page_index]
     data = page.get_text("dict")
     lines: list[TextLine] = []
     for block in data.get("blocks", []):
@@ -42,13 +49,80 @@ def iter_page_lines(page: pymupdf.Page, page_index: int) -> list[TextLine]:
                 )
             )
     lines.sort(key=lambda item: (item.y0, item.x0))
+    if cache is not None:
+        cache[page_index] = lines
     return lines
 
 
-def iter_document_lines(doc: pymupdf.Document) -> list[TextLine]:
+def merge_visual_lines(lines: list[TextLine], *, y_tolerance: float = 3.5) -> list[TextLine]:
+    """Merge horizontally separated fragments that lie on the same visual line.
+
+    OCR and multi-block PDFs frequently emit section numbers, titles, and
+    right-aligned page numbers as separate text blocks sharing the same y band.
+    """
+    if len(lines) <= 1:
+        return list(lines)
+
+    ordered = sorted(lines, key=lambda item: (item.y0, item.x0))
+    rows: list[list[TextLine]] = []
+    row_bounds: list[tuple[float, float]] = []
+
+    for line in ordered:
+        lh = max(1.0, line.y1 - line.y0)
+        placed = False
+        if rows:
+            ry0, ry1 = row_bounds[-1]
+            rh = max(1.0, ry1 - ry0)
+            overlap = min(ry1, line.y1) - max(ry0, line.y0)
+            if abs(line.y0 - ry0) <= y_tolerance or overlap >= 0.45 * min(rh, lh):
+                rows[-1].append(line)
+                row_bounds[-1] = (min(ry0, line.y0), max(ry1, line.y1))
+                placed = True
+        if not placed:
+            rows.append([line])
+            row_bounds.append((line.y0, line.y1))
+
+    merged: list[TextLine] = []
+    for row in rows:
+        if len(row) == 1:
+            merged.append(row[0])
+            continue
+        row.sort(key=lambda item: item.x0)
+        text = normalize_space(" ".join(item.text for item in row))
+        if not text:
+            continue
+        best = max(row, key=lambda item: item.size)
+        flags = 0
+        for item in row:
+            flags |= item.flags
+        bbox = (
+            min(item.x0 for item in row),
+            min(item.y0 for item in row),
+            max(item.x1 for item in row),
+            max(item.y1 for item in row),
+        )
+        merged.append(
+            TextLine(
+                text=text,
+                size=best.size,
+                flags=flags,
+                font=best.font,
+                bbox=bbox,
+                page_index=row[0].page_index,
+                origin_y=min(item.origin_y for item in row),
+            )
+        )
+    return merged
+
+
+def iter_document_lines(
+    doc: pymupdf.Document,
+    *,
+    cache: dict[int, list[TextLine]] | None = None,
+) -> list[TextLine]:
     lines: list[TextLine] = []
     for index, page in enumerate(doc):
-        lines.extend(iter_page_lines(page, index))
+        lines.extend(iter_page_lines(page, index, cache=cache))
     return lines
 
 

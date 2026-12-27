@@ -6,6 +6,7 @@ import pymupdf
 
 from pdftoc.errors import ValidationError
 from pdftoc.models import TocDocument, TocEntry, ValidationIssue
+from pdftoc.textutil import normalize_title
 
 
 def validate_entries(
@@ -30,6 +31,7 @@ def validate_entries(
 
     prev_level = 0
     prev_page: int | None = None
+    seen_page_titles: set[tuple[int, str]] = set()
     for entry in entries:
         where = f"line {entry.line_no}: " if entry.line_no else ""
         if not entry.title.strip():
@@ -66,8 +68,44 @@ def validate_entries(
             issues.append(
                 ValidationIssue("error", f"{where}negative @y coordinate", entry.line_no)
             )
+        norm_title = normalize_title(entry.title)
+        if norm_title:
+            dup_key = (entry.page, norm_title)
+            if dup_key in seen_page_titles:
+                issues.append(
+                    ValidationIssue(
+                        "warning",
+                        f"{where}duplicate title on page {entry.page} ({entry.title})",
+                        entry.line_no,
+                    )
+                )
+            else:
+                seen_page_titles.add(dup_key)
+        if entry.level >= 6:
+            issues.append(
+                ValidationIssue(
+                    "warning",
+                    f"{where}deeply nested level {entry.level} ({entry.title})",
+                    entry.line_no,
+                )
+            )
         prev_level = entry.level
         prev_page = entry.page
+
+    if page_count >= 50 and len(entries) < 3:
+        issues.append(
+            ValidationIssue(
+                "warning",
+                f"unusually few TOC entries ({len(entries)}) for a {page_count}-page PDF",
+            )
+        )
+    elif page_count >= 10 and len(entries) > int(page_count * 2.0):
+        issues.append(
+            ValidationIssue(
+                "warning",
+                f"unusually high TOC entry count ({len(entries)} entries for {page_count} pages); check for heading extraction noise",
+            )
+        )
 
     if strict:
         for issue in issues:

@@ -16,6 +16,7 @@ from pdftoc.ghostscript import ghostscript_available, run_ghostscript
 from pdftoc.pdfio import (
     atomic_replace,
     collect_metrics,
+    ensure_pagemode_use_outlines,
     extract_page_texts,
     make_temp_pdf,
     open_pdf,
@@ -384,6 +385,9 @@ def compress_pdf(
         raise PdftocError("compression lost bookmarks")
     if after.links < before.links:
         raise PdftocError("compression lost internal links")
+
+    if after.bookmarks > 0 and ensure_pagemode_use_outlines(dest, password=password):
+        after = collect_metrics(dest, password=password)
 
     return CompressResult(
         input_path=str(src),

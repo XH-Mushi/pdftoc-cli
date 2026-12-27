@@ -6,6 +6,7 @@ import os
 import tempfile
 from pathlib import Path
 
+import pikepdf
 import pymupdf
 
 from pdftoc.errors import IoError, PdftocError
@@ -82,6 +83,40 @@ def get_pagemode(doc: pymupdf.Document) -> str | None:
     if kind == "null":
         return None
     return value.lstrip("/")
+
+
+def ensure_pagemode_use_outlines(
+    path: str | Path,
+    *,
+    password: str | None = None,
+    force: bool = False,
+) -> bool:
+    """Guarantee Catalog /PageMode is /UseOutlines when the PDF carries bookmarks.
+
+    Some PyMuPDF versions rewrite /PageMode (for example to /UseAttachments)
+    during garbage-collected saves. Using pikepdf preserves /UseOutlines reliably.
+    """
+    file_path = Path(path)
+    with pikepdf.open(file_path, password=password or "") as pdf:
+        has_outlines = "/Outlines" in pdf.Root
+        if not force and not has_outlines:
+            return False
+        current = str(pdf.Root.get("/PageMode", ""))
+        if current == "/UseOutlines":
+            return False
+        pdf.Root.PageMode = pikepdf.Name.UseOutlines
+        tmp = make_temp_pdf(file_path)
+        try:
+            pdf.save(
+                tmp,
+                object_stream_mode=pikepdf.ObjectStreamMode.preserve,
+                recompress_flate=False,
+            )
+            atomic_replace(tmp, file_path)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+    return True
 
 
 def snapshot_outline(doc: pymupdf.Document) -> list[TocEntry]:
