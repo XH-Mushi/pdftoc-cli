@@ -58,7 +58,11 @@ def extract_worker(payload: dict) -> dict:
         dest = Path(payload["output"])
         doc = open_pdf(src, password=payload.get("password"))
         try:
-            document = extract_toc(doc, method=payload.get("method", "auto"))
+            document = extract_toc(
+                doc,
+                method=payload.get("method", "auto"),
+                include_subheadings=payload.get("include_subheadings", False),
+            )
         finally:
             doc.close()
         header = [

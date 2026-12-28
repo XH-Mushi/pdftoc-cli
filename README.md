@@ -80,6 +80,12 @@ Chapter 1 Introduction  1
 - `@printed-pages` / `@pdf-pages` 可强制页码解释方式。
 - 罗马数字页码（如 `ii`）可用于前言。
 
+`extract --include-subheadings`（默认关闭）会在上述结果的基础上，额外扫描正文中独立成行、左对齐、段前留白明显的斜体/粗体无编号小标题，按 `(页码, y)` 位置插入并嵌套在前一个标题之下（层级 = 上级 + 1）。图表注、公式、`a) b) c)` 字母编号项、参考文献/索引之后的内容，以及与已有编号标题重复的行会被过滤；新增条目沿用检测到的 `@offset` 印刷页码。默认关闭时输出与之前完全一致。例如在 486 页 Risken 样书上：默认 219 条印刷目录条目；加上该选项后共 369 条，人工精修版中 149 条无编号小标题全部找回（召回 149/149），新增条目精确率 149/150，对照 376 条人工版的整体重建率由 58.2% 提升到 97.9%。
+
+```bash
+pdftoc extract book.pdf -o book.toc.txt --method auto --include-subheadings
+```
+
 `extract --method printed` 会解析印刷目录行（含点线引导符），并把目录标题与正文标题对齐，自动估计印刷页到 PDF 页的偏移。`extract --method headings` 综合字号、粗斜体，以及中英文编号模式（`Chapter 1`、`1.2.3`、`Appendix A`、`第一章`、`1.1`）。
 
 ## 压缩

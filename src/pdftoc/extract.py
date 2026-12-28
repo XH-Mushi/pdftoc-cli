@@ -32,6 +32,22 @@ def export_bookmarks(doc: pymupdf.Document, *, fill_y: bool = False) -> list[Toc
 def extract_toc(
     doc: pymupdf.Document,
     method: ExtractMethod = "auto",
+    *,
+    include_subheadings: bool = False,
+) -> TocDocument:
+    page_cache: dict[int, list[TextLine]] = {}
+    document = _extract_base(doc, method, page_cache)
+    if include_subheadings:
+        from pdftoc.subheadings import add_subheadings
+
+        document = add_subheadings(doc, document, cache=page_cache)
+    return document
+
+
+def _extract_base(
+    doc: pymupdf.Document,
+    method: ExtractMethod = "auto",
+    page_cache: dict[int, list[TextLine]] | None = None,
 ) -> TocDocument:
     if method == "bookmarks":
         entries = export_bookmarks(doc, fill_y=True)
@@ -39,7 +55,8 @@ def extract_toc(
             raise PdftocError("PDF has no bookmarks to export")
         return TocDocument(entries=entries, page_numbering="pdf")
 
-    page_cache: dict[int, list[TextLine]] = {}
+    if page_cache is None:
+        page_cache = {}
 
     if method == "headings":
         heading_entries = extract_headings(doc, cache=page_cache)

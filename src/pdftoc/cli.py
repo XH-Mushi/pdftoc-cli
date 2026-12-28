@@ -52,6 +52,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="extraction strategy",
     )
+    extract.add_argument(
+        "--include-subheadings",
+        action="store_true",
+        help="also add unnumbered standalone italic/bold subheadings found in the body text",
+    )
 
     validate = sub.add_parser("validate", help="validate a TOC text file against a PDF")
     validate.add_argument("pdf", help="input PDF")
@@ -209,6 +214,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 "input": str(src),
                 "output": str(dest),
                 "method": args.method,
+                "include_subheadings": args.include_subheadings,
                 "password": args.password,
                 "dry_run": args.dry_run,
             }
