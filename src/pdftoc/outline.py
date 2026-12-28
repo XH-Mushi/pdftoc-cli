@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import re
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -23,7 +24,11 @@ from pdftoc.printed import (
     is_toc_header_or_footer,
     iter_printed_toc_items,
 )
-from pdftoc.textutil import normalize_title
+from pdftoc.textutil import normalize_title as _normalize_title
+
+
+# Matching normalizes the same TOC titles thousands of times; memoize.
+normalize_title = functools.lru_cache(maxsize=None)(_normalize_title)
 from pdftoc.toc_text import resolve_document_pages
 from pdftoc.validate import raise_if_invalid, validate_document
 
@@ -51,6 +56,7 @@ def apply_outline(doc: pymupdf.Document, entries: list[TocEntry]) -> None:
     doc.set_pagemode("UseOutlines")
 
 
+@functools.lru_cache(maxsize=None)
 def _split_number_prefix(title: str) -> tuple[str | None, str]:
     text = title.strip()
     match = _ENTRY_NUM_RE.match(text)
@@ -61,6 +67,9 @@ def _split_number_prefix(title: str) -> tuple[str | None, str]:
     return num, rest
 
 
+_MIN_SIMILARITY = 0.52
+
+
 def _similarity(left: str, right: str) -> float:
     if not left or not right:
         return 0.0
@@ -69,7 +78,13 @@ def _similarity(left: str, right: str) -> float:
     shorter, longer = (left, right) if len(left) <= len(right) else (right, left)
     if len(shorter) >= 12 and longer.startswith(shorter):
         return 0.96
-    return SequenceMatcher(None, left, right).ratio()
+    matcher = SequenceMatcher(None, left, right)
+    # Every caller rejects similarities below 0.52. Both quick ratios are upper
+    # bounds of ratio(), so a bound below 0.52 means the pair is rejected anyway;
+    # returning 0.0 keeps the decision identical while skipping the O(n^2) match.
+    if matcher.real_quick_ratio() < _MIN_SIMILARITY or matcher.quick_ratio() < _MIN_SIMILARITY:
+        return 0.0
+    return matcher.ratio()
 
 
 def _match_entry_index(

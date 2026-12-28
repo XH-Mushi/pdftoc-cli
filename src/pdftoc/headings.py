@@ -9,6 +9,7 @@ import pymupdf
 
 from pdftoc.layout import body_font_size, iter_page_lines
 from pdftoc.models import TextLine, TocEntry
+from pdftoc.pagescan import prefetch_page_lines
 from pdftoc.printed import detect_printed_toc_pages, parse_printed_toc_line
 from pdftoc.textutil import normalize_space, normalize_title
 
@@ -148,6 +149,7 @@ def extract_headings(
     page_widths: list[float] = []
     page_heights: list[float] = []
     all_lines: list[TextLine] = []
+    prefetch_page_lines(doc, page_cache)
     for index, page in enumerate(doc):
         lines = iter_page_lines(page, index, cache=page_cache)
         pages_lines.append(lines)

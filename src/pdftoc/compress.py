@@ -13,6 +13,7 @@ import pymupdf
 from pdftoc.dedup import deduplicate_resources
 from pdftoc.errors import PdftocError, UsageError
 from pdftoc.ghostscript import ghostscript_available, run_ghostscript
+from pdftoc.parallel_images import parallel_worker_count, rewrite_images_parallel
 from pdftoc.pdfio import (
     atomic_replace,
     collect_metrics,
@@ -147,16 +148,20 @@ def _pikepdf_polish(src: Path, dest: Path) -> None:
         )
 
 
+def _rewrite_kwargs(options: dict) -> dict:
+    return {
+        "dpi_threshold": options["dpi_threshold"],
+        "dpi_target": options["dpi_target"],
+        "quality": options["quality"],
+        "lossy": True,
+        "lossless": True,
+    }
+
+
 def _rewrite_images(doc: pymupdf.Document, options: dict) -> None:
     if not any(page.get_images() for page in doc):
         return
-    doc.rewrite_images(
-        dpi_threshold=options["dpi_threshold"],
-        dpi_target=options["dpi_target"],
-        quality=options["quality"],
-        lossy=True,
-        lossless=True,
-    )
+    doc.rewrite_images(**_rewrite_kwargs(options))
 
 
 def _finalize_with_restore(
@@ -201,10 +206,26 @@ def _compress_once(
     work_pdf = make_temp_pdf(dest)
     polished = make_temp_pdf(dest)
     gs_out = make_temp_pdf(dest)
+    rewritten: Path | None = None
     try:
-        doc = open_pdf(src, password=password)
+        open_path = src
+        if image_options is not None and not password:
+            probe = open_pdf(src)
+            try:
+                workers = parallel_worker_count(probe.page_count)
+                has_images = workers > 1 and any(page.get_images() for page in probe)
+            finally:
+                probe.close()
+            if has_images:
+                candidate = make_temp_pdf(dest)
+                if rewrite_images_parallel(src, candidate, _rewrite_kwargs(image_options), workers=workers):
+                    rewritten = candidate
+                    open_path = candidate
+                else:
+                    candidate.unlink(missing_ok=True)
+        doc = open_pdf(open_path, password=password)
         try:
-            if image_options is not None:
+            if image_options is not None and rewritten is None:
                 _rewrite_images(doc, image_options)
             restore_navigation(
                 doc,
@@ -237,8 +258,9 @@ def _compress_once(
         preserved = _finalize_with_restore(chosen, dest, navigation, original_texts)
         return used_gs, preserved
     finally:
-        for path in (work_pdf, polished, gs_out):
-            path.unlink(missing_ok=True)
+        for path in (work_pdf, polished, gs_out, rewritten):
+            if path is not None:
+                path.unlink(missing_ok=True)
 
 
 def compress_pdf(

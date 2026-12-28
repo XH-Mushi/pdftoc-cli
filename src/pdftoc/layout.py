@@ -7,6 +7,10 @@ import pymupdf
 from pdftoc.models import TextLine
 from pdftoc.textutil import normalize_space
 
+# Skip image decoding: scanned books carry full-page images and decoding them
+# makes get_text("dict") ~100x slower, while the text blocks are identical.
+_DICT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+
 
 def iter_page_lines(
     page: pymupdf.Page,
@@ -16,7 +20,7 @@ def iter_page_lines(
 ) -> list[TextLine]:
     if cache is not None and page_index in cache:
         return cache[page_index]
-    data = page.get_text("dict")
+    data = page.get_text("dict", flags=_DICT_FLAGS)
     lines: list[TextLine] = []
     for block in data.get("blocks", []):
         if block.get("type") != 0:

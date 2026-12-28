@@ -10,6 +10,7 @@ import pymupdf
 from pdftoc.layout import iter_page_lines, merge_visual_lines
 from pdftoc.locate import locate_heading_y
 from pdftoc.models import OffsetRule, TextLine, TocEntry
+from pdftoc.pagescan import extract_page_texts
 from pdftoc.textutil import normalize_space, normalize_title, roman_to_int
 
 _LEADER_RUN_PATTERN = r'(?:[\.·•…][\s\.·•…,"\'\`~;:]*[\.·•…][\s\.·•…,"\'\`~;:]*)'
@@ -267,8 +268,7 @@ def parse_printed_toc(
 def _extract_page_norm_lines(doc: pymupdf.Document) -> list[list[str]]:
     """Extract and normalize plain-text lines once per page (fast: ~0.5s for 500p)."""
     result: list[list[str]] = []
-    for page in doc:
-        raw = page.get_text("text")
+    for raw in extract_page_texts(doc):
         lines = [normalize_title(ln) for ln in raw.splitlines()]
         result.append([ln for ln in lines if ln])
     return result
