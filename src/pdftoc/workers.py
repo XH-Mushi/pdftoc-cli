@@ -82,6 +82,8 @@ def extract_worker(payload: dict) -> dict:
                 for rule in document.offset_rules
             )
             header.append(f"detected offset {offsets}")
+        for w in document.warnings:
+            header.append(f"WARNING: {w}")
         text = format_toc(
             document.entries,
             with_y=True,
@@ -97,7 +99,10 @@ def extract_worker(payload: dict) -> dict:
             "input": str(src),
             "output": str(dest),
             "exit_code": OK,
-            "message": f"extracted {len(document.entries)} entries -> {dest}",
+            "message": (
+                f"extracted {len(document.entries)} entries -> {dest}"
+                + (f" | warnings: {'; '.join(document.warnings)}" if document.warnings else "")
+            ),
         }
     except Exception as exc:  # noqa: BLE001
         return _fail(payload, exc)
@@ -185,6 +190,8 @@ def process_worker(payload: dict) -> dict:
                 finally:
                     doc.close()
             if document is not None:
+                for w in document.warnings:
+                    messages.append(f"WARNING: {w}")
                 tmp_toc_pdf = dest.with_name(f".{dest.stem}.tocwork.pdf")
                 apply_result = apply_toc_file(
                     src,

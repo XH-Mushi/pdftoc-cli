@@ -39,6 +39,7 @@ class TocDocument:
     offset_rules: list[OffsetRule] = field(default_factory=list)
     page_numbering: str = "pdf"  # "pdf" or "printed"
     source_path: str | None = None
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass

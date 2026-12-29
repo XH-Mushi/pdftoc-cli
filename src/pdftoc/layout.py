@@ -63,28 +63,54 @@ def merge_visual_lines(lines: list[TextLine], *, y_tolerance: float = 3.5) -> li
 
     OCR and multi-block PDFs frequently emit section numbers, titles, and
     right-aligned page numbers as separate text blocks sharing the same y band.
+    Uses baseline (origin_y) clustering when available so OCR fragments with
+    inflated dot-leader bounding boxes do not chain adjacent rows together.
     """
     if len(lines) <= 1:
         return list(lines)
 
-    ordered = sorted(lines, key=lambda item: (item.y0, item.x0))
+    use_baseline = all(line.origin_y > 0.0 for line in lines)
+    if use_baseline:
+        ordered = sorted(lines, key=lambda item: (item.origin_y, item.x0))
+    else:
+        ordered = sorted(lines, key=lambda item: (item.y0, item.x0))
+
+    heights = sorted(max(1.0, item.y1 - item.y0) for item in ordered)
+    median_h = max(6.0, min(24.0, heights[len(heights) // 2]))
+    bloated_h = max(18.0, median_h * 2.1)
+
     rows: list[list[TextLine]] = []
-    row_bounds: list[tuple[float, float]] = []
+    row_anchors: list[tuple[float, float, float]] = []  # (anchor_oy, anchor_y0, anchor_y1)
 
     for line in ordered:
         lh = max(1.0, line.y1 - line.y0)
         placed = False
         if rows:
-            ry0, ry1 = row_bounds[-1]
+            anchor_oy, ry0, ry1 = row_anchors[-1]
             rh = max(1.0, ry1 - ry0)
-            overlap = min(ry1, line.y1) - max(ry0, line.y0)
-            if abs(line.y0 - ry0) <= y_tolerance or overlap >= 0.45 * min(rh, lh):
+            if use_baseline:
+                same_row = abs(line.origin_y - anchor_oy) <= max(y_tolerance, 4.0)
+            else:
+                overlap = min(ry1, line.y1) - max(ry0, line.y0)
+                non_bloated = max(rh, lh) <= 2.0 * min(rh, lh) and lh <= bloated_h and rh <= bloated_h
+                same_row = abs(line.y0 - ry0) <= y_tolerance or (
+                    non_bloated and overlap >= 0.45 * min(rh, lh)
+                )
+            if same_row:
                 rows[-1].append(line)
-                row_bounds[-1] = (min(ry0, line.y0), max(ry1, line.y1))
+                n = len(rows[-1])
+                new_oy = (anchor_oy * (n - 1) + line.origin_y) / n
+                if lh <= bloated_h:
+                    if rh > bloated_h:
+                        row_anchors[-1] = (new_oy, line.y0, line.y1)
+                    else:
+                        row_anchors[-1] = (new_oy, min(ry0, line.y0), max(ry1, line.y1))
+                else:
+                    row_anchors[-1] = (new_oy, ry0, ry1)
                 placed = True
         if not placed:
             rows.append([line])
-            row_bounds.append((line.y0, line.y1))
+            row_anchors.append((line.origin_y, line.y0, line.y1))
 
     merged: list[TextLine] = []
     for row in rows:
@@ -99,11 +125,13 @@ def merge_visual_lines(lines: list[TextLine], *, y_tolerance: float = 3.5) -> li
         flags = 0
         for item in row:
             flags |= item.flags
+        normal_items = [item for item in row if (item.y1 - item.y0) <= bloated_h]
+        y_items = normal_items if normal_items else row
         bbox = (
             min(item.x0 for item in row),
-            min(item.y0 for item in row),
+            min(item.y0 for item in y_items),
             max(item.x1 for item in row),
-            max(item.y1 for item in row),
+            max(item.y1 for item in y_items),
         )
         merged.append(
             TextLine(
@@ -113,7 +141,7 @@ def merge_visual_lines(lines: list[TextLine], *, y_tolerance: float = 3.5) -> li
                 font=best.font,
                 bbox=bbox,
                 page_index=row[0].page_index,
-                origin_y=min(item.origin_y for item in row),
+                origin_y=sum(item.origin_y for item in row) / len(row),
             )
         )
     return merged

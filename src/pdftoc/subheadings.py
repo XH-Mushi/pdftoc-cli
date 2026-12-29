@@ -36,9 +36,24 @@ _CAPTION = re.compile(
 )
 _LABEL = re.compile(
     r"^(?:(?:theorem|lemma|corollary|proposition|definition|remark|proof|example|"
-    r"exercise|problem|note|assumption|axiom|claim)\b\s*\d|(?:proof|定理|引理|推论|定义|证明|注)\b)",
+    r"exercise|problem|note|assumption|axiom|claim|form|formula|eq\.?)\b\s*(?:\(|\d)|"
+    r"(?:illustrative|worked)\s+examples?\b|"
+    r"(?:proof|定理|引理|推论|定义|证明|注)\b)",
     re.IGNORECASE,
 )
+_DISCOURSE_WORDS = {
+    "this", "these", "those", "that", "then", "thus", "hence", "therefore",
+    "similarly", "first", "second", "third", "fourth", "fifth", "putting",
+    "substituting", "integrating", "differentiating", "whence", "where",
+    "here", "now", "next", "also", "again", "but", "and", "or", "so", "for",
+    "let", "take", "mark", "since", "because", "however", "moreover",
+    "furthermore", "consequently", "otherwise", "namely", "finally", "lastly",
+}
+_DISCOURSE_STARTERS = {
+    "therefore", "thus", "hence", "whence", "similarly", "putting",
+    "substituting", "integrating", "differentiating", "take", "let",
+    "but", "then", "since", "because", "where", "here", "now",
+}
 _EQNUM_ONLY = re.compile(r"^[\(\[]?\s*[A-Z]?\d+(?:\.\d+)*\s*[a-z]?\s*[\)\]]?$")
 _MATH_CHARS = set("<>+\\|^_{}[]~≈≤≥∑∫√")
 # Lettered paragraph items "a) ..." are enumerations, not subheadings.
@@ -157,12 +172,28 @@ def _looks_like_title_text(text: str) -> bool:
         return False
     if numbering_level(stripped) is not None or _OCR_NUMBERED.match(stripped):
         return False
+    from pdftoc.extract import is_garbled_cjk_title
+
+    if is_garbled_cjk_title(stripped):
+        return False
     math = sum(1 for ch in stripped if ch in _MATH_CHARS)
-    if math >= 2:
+    if math >= 2 or (math >= 1 and len(stripped) <= 20):
         return False
     digits = sum(1 for ch in stripped if ch.isdigit())
     if digits > _letters(stripped):
         return False
+    words = re.findall(r"[A-Za-z]+", stripped)
+    if words:
+        first_word = words[0].lower()
+        if len(words) == 1:
+            if first_word in _DISCOURSE_WORDS or len(stripped) <= 5:
+                return False
+        else:
+            if first_word in _DISCOURSE_STARTERS:
+                return False
+            short_tokens = sum(1 for w in words if len(w) <= 2)
+            if short_tokens / len(words) >= 0.6 and len(words) <= 4:
+                return False
     first_alpha = next((ch for ch in stripped if ch.isalpha()), "")
     if first_alpha and first_alpha.islower():
         # allow lettered items like "a) Title" only when the marker is followed by a capital
@@ -360,9 +391,10 @@ def find_subheadings(
             plain.append(hit)
 
     # Use the style cue when the document clearly uses italic/bold standalone lines.
-    if len(styled) >= 3:
-        return styled
-    return styled + plain
+    chosen = styled if len(styled) >= 3 else (styled + plain)
+    # Suppress boilerplate labels repeated >= 4 times across the document
+    counts = Counter(normalize_title(h.title) for h in chosen if normalize_title(h.title))
+    return [h for h in chosen if counts[normalize_title(h.title)] < 4]
 
 
 def _same_heading(a: str, b: str) -> bool:

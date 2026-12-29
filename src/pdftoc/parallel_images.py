@@ -1,16 +1,17 @@
 """Parallel image downsampling for lossy compression.
 
-``Document.rewrite_images`` is single-threaded and dominates lossy compression
-of scanned books.  For large documents the pages are split into contiguous
+Document.rewrite_images is single-threaded and dominates lossy compression
+of scanned books. For large documents the pages are split into contiguous
 chunks with pikepdf (a structural copy, so image streams are untouched), each
-chunk is rewritten by ``rewrite_images`` in a worker process, and the rewritten
-image streams are copied back into the *original* document.  Page content,
-annotations, outlines and catalog entries are therefore exactly those of the
-input; only image XObjects change, as with the serial path.
+chunk is rewritten by rewrite_images in a worker process, and the rewritten
+image streams (and unshared /SMask streams) are copied back into the original
+document. Page content, annotations, outlines and catalog entries are therefore
+exactly those of the input; only image XObjects change, as with the serial path.
 
-If the image mapping cannot be established safely (inline images, shared
-images, soft masks, differing image counts, encrypted input, worker failure),
-the caller falls back to the serial ``rewrite_images``.
+A fast preflight verifies compatibility before spawning workers. If the image
+mapping cannot be established safely (inline images, shared images, /Mask,
+differing image counts, encrypted input, worker failure), the caller falls back
+to the serial rewrite_images.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from pikepdf import parse_content_stream
 
 PARALLEL_MIN_PAGES = 60
 _MAX_WORKERS = 8
+_UNSAFE_IMAGE_KEYS = ("/Mask", "/Alternates", "/OPI")
 
 
 def parallel_worker_count(page_count: int) -> int:
@@ -57,11 +59,7 @@ def _page_images(
     page: pikepdf.Page,
     names: list[tuple[str, ...]] | None = None,
 ) -> list[pikepdf.Object] | None:
-    """Image XObjects of a page in painting order, or None if unsupported.
-
-    When ``names`` is given, the resource-name path of each image (page
-    resource name, plus names inside nested forms) is appended to it.
-    """
+    """Image XObjects of a page in painting order, or None if unsupported."""
     order: list[pikepdf.Object] = []
     seen: set[tuple[int, int]] = set()
 
@@ -115,17 +113,92 @@ def _resolve_name_path(page: pikepdf.Page, name_path: tuple[str, ...]):
     return target
 
 
-_UNSAFE_IMAGE_KEYS = ("/SMask", "/Mask", "/Alternates", "/OPI")
-
-
 def _value_text(value) -> str:
     if isinstance(value, pikepdf.Object):
         return value.unparse().decode("latin1")
     return str(value)
 
 
+def _is_valid_smask(obj: pikepdf.Object) -> bool:
+    if not isinstance(obj, pikepdf.Object) or not obj.is_indirect:
+        return False
+    if obj.get("/Subtype") != pikepdf.Name.Image:
+        return False
+    if any(key in obj for key in _UNSAFE_IMAGE_KEYS) or "/SMask" in obj:
+        return False
+    return True
+
+
+def _has_unsafe_indirects(obj: pikepdf.Object, *, allow_smask: bool = False) -> bool:
+    for key, value in obj.items():
+        if key == "/Length":
+            continue
+        if allow_smask and key == "/SMask":
+            continue
+        if isinstance(value, pikepdf.Object) and value.is_indirect:
+            return True
+    return False
+
+
+def _copy_image_dict(old: pikepdf.Object, new: pikepdf.Object, *, preserve_smask: bool = False) -> dict[str, str]:
+    skip = {"/Length"}
+    if preserve_smask:
+        skip.add("/SMask")
+    for key in list(old.keys()):
+        if key not in skip and key not in new.keys():
+            del old[key]
+    for key, value in new.items():
+        if key in skip:
+            continue
+        old[key] = (
+            pikepdf.Object.parse(value.unparse())
+            if isinstance(value, pikepdf.Object)
+            else value
+        )
+    return {
+        str(key): _value_text(value)
+        for key, value in old.items()
+        if key != "/Length"
+    }
+
+
+def _preflight_parallel(src: Path) -> int:
+    """Return page_count if src is safe for parallel image rewriting, else 0."""
+    try:
+        with pikepdf.open(src) as pdf:
+            if pdf.is_encrypted:
+                return 0
+            page_count = len(pdf.pages)
+            if page_count < PARALLEL_MIN_PAGES:
+                return 0
+            used: set[int] = set()
+            for page in pdf.pages:
+                imgs = _page_images(page)
+                if imgs is None:
+                    return 0
+                for img in imgs:
+                    if any(key in img for key in _UNSAFE_IMAGE_KEYS):
+                        return 0
+                    xref = img.objgen[0]
+                    if xref in used:
+                        return 0
+                    used.add(xref)
+                    if "/SMask" in img:
+                        sm = img["/SMask"]
+                        if not _is_valid_smask(sm):
+                            return 0
+                        sm_xref = sm.objgen[0]
+                        if sm_xref in used:
+                            return 0
+                        used.add(sm_xref)
+            return page_count
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def _transplant(original: Path, chunks: list[str], dest: Path) -> bool:
-    staged: list[tuple[int, tuple[str, ...], bytes, dict[str, str]]] = []
+    # (page_index, name_path, is_smask, raw_bytes, keys)
+    staged: list[tuple[int, tuple[str, ...], bool, bytes, dict[str, str]]] = []
     used: set[int] = set()
     with pikepdf.open(original) as orig:
         index = 0
@@ -147,39 +220,36 @@ def _transplant(original: Path, chunks: list[str], dest: Path) -> bool:
                             return False
                         if any(key in new for key in _UNSAFE_IMAGE_KEYS):
                             return False
-                        if any(
-                            isinstance(value, pikepdf.Object) and value.is_indirect
-                            for key, value in new.items()
-                            if key != "/Length"
-                        ):
+                        has_old_sm = "/SMask" in old
+                        has_new_sm = "/SMask" in new
+                        if has_old_sm != has_new_sm:
+                            return False
+                        if _has_unsafe_indirects(new, allow_smask=has_new_sm):
                             return False
                         xref = old.objgen[0]
                         if xref in used:
-                            # shared image: serial path decides once globally
                             return False
                         used.add(xref)
-                        for key in list(old.keys()):
-                            if key != "/Length" and key not in new.keys():
-                                del old[key]
-                        for key, value in new.items():
-                            if key == "/Length":
-                                continue
-                            old[key] = (
-                                pikepdf.Object.parse(value.unparse())
-                                if isinstance(value, pikepdf.Object)
-                                else value
+
+                        if has_old_sm:
+                            old_sm = old["/SMask"]
+                            new_sm = new["/SMask"]
+                            if not (_is_valid_smask(old_sm) and _is_valid_smask(new_sm)):
+                                return False
+                            if _has_unsafe_indirects(new_sm, allow_smask=False):
+                                return False
+                            sm_xref = old_sm.objgen[0]
+                            if sm_xref in used:
+                                return False
+                            used.add(sm_xref)
+                            sm_keys = _copy_image_dict(old_sm, new_sm, preserve_smask=False)
+                            staged.append(
+                                (index - 1, name_paths[position], True, new_sm.read_raw_bytes(), sm_keys)
                             )
+
+                        keys = _copy_image_dict(old, new, preserve_smask=has_old_sm)
                         staged.append(
-                            (
-                                index - 1,
-                                name_paths[position],
-                                new.read_raw_bytes(),
-                                {
-                                    str(key): _value_text(value)
-                                    for key, value in old.items()
-                                    if key != "/Length"
-                                },
-                            )
+                            (index - 1, name_paths[position], False, new.read_raw_bytes(), keys)
                         )
         if index != len(orig.pages):
             return False
@@ -188,13 +258,19 @@ def _transplant(original: Path, chunks: list[str], dest: Path) -> bool:
         tmp = Path(tmp_name)
         orig.save(tmp)
 
-    # Saving may renumber objects, so resolve each image again by page and
-    # resource-name path instead of trusting the xref recorded before saving.
     resolved: list[tuple[int, bytes, dict[str, str]]] = []
     with pikepdf.open(tmp) as saved:
-        for page_index, name_path, raw, keys in staged:
+        for page_index, name_path, is_smask, raw, keys in staged:
             target = _resolve_name_path(saved.pages[page_index], name_path)
-            if target is None or target.objgen[0] <= 0:
+            if target is None:
+                tmp.unlink(missing_ok=True)
+                return False
+            if is_smask:
+                if "/SMask" not in target:
+                    tmp.unlink(missing_ok=True)
+                    return False
+                target = target["/SMask"]
+            if target.objgen[0] <= 0:
                 tmp.unlink(missing_ok=True)
                 return False
             resolved.append((target.objgen[0], raw, keys))
@@ -205,8 +281,6 @@ def _transplant(original: Path, chunks: list[str], dest: Path) -> bool:
     doc = pymupdf.open(tmp)
     try:
         for xref, raw, keys in resolved:
-            # update_stream stores the bytes verbatim but drops /Filter and
-            # /DecodeParms, so restore them from the rewritten image dictionary.
             doc.update_stream(xref, raw, compress=0)
             for key in ("/Filter", "/DecodeParms"):
                 if key in keys:
@@ -225,21 +299,15 @@ def rewrite_images_parallel(
     *,
     workers: int,
 ) -> bool:
-    """Rewrite images into ``dest`` using worker processes.
+    """Rewrite images into dest using worker processes.
 
     Returns True on success. Returns False when the parallel path is not
-    applicable; ``dest`` is then unspecified and the caller must run the
+    applicable; dest is then unspecified and the caller must run the
     serial path.
     """
     if workers <= 1 or "fork" not in multiprocessing.get_all_start_methods():
         return False
-    try:
-        with pikepdf.open(src) as pdf:
-            if pdf.is_encrypted:
-                return False
-            page_count = len(pdf.pages)
-    except Exception:  # noqa: BLE001
-        return False
+    page_count = _preflight_parallel(src)
     if page_count < PARALLEL_MIN_PAGES:
         return False
 

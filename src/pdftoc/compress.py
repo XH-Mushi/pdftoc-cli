@@ -263,6 +263,62 @@ def _compress_once(
                 path.unlink(missing_ok=True)
 
 
+def _filter_contains(obj: pikepdf.Object, name: str) -> bool:
+    flt = obj.get("/Filter")
+    if flt is None:
+        return False
+    if isinstance(flt, pikepdf.Array):
+        return any(str(item) == name for item in flt)
+    return str(flt) == name
+
+
+def _is_jbig2_or_mrc_dominant(src: Path, password: str | None = None) -> bool:
+    """Detect JBIG2 or JPX+SMask (MRC) scanned PDFs where Ghostscript bloats size."""
+    try:
+        open_kwargs = {"password": password} if password else {}
+        with pikepdf.open(src, **open_kwargs) as pdf:
+            n = len(pdf.pages)
+            if n == 0:
+                return False
+            step = max(1, n // 40)
+            total_bytes = 0
+            compact_bytes = 0
+            seen: set[int] = set()
+            for idx in range(0, n, step):
+                resources = pdf.pages[idx].Resources
+                xobjs = resources.get("/XObject") if resources is not None else None
+                if not xobjs:
+                    continue
+                for val in xobjs.values():
+                    if not isinstance(val, pikepdf.Object) or val.get("/Subtype") != pikepdf.Name.Image:
+                        continue
+                    xref = val.objgen[0]
+                    if xref in seen:
+                        continue
+                    seen.add(xref)
+                    try:
+                        raw_len = len(val.read_raw_bytes())
+                    except Exception:  # noqa: BLE001
+                        continue
+                    is_jbig2 = _filter_contains(val, "/JBIG2Decode")
+                    is_jpx = _filter_contains(val, "/JPXDecode")
+                    sm = val.get("/SMask")
+                    sm_len = 0
+                    sm_is_jbig2 = False
+                    if isinstance(sm, pikepdf.Object) and sm.get("/Subtype") == pikepdf.Name.Image:
+                        try:
+                            sm_len = len(sm.read_raw_bytes())
+                        except Exception:  # noqa: BLE001
+                            sm_len = 0
+                        sm_is_jbig2 = _filter_contains(sm, "/JBIG2Decode")
+                    total_bytes += raw_len + sm_len
+                    if is_jbig2 or (is_jpx and (sm_is_jbig2 or sm_len > 0)):
+                        compact_bytes += raw_len + sm_len
+            return total_bytes > 0 and (compact_bytes / total_bytes) >= 0.70
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def compress_pdf(
     input_path: str | Path,
     output_path: str | Path,
@@ -291,7 +347,11 @@ def compress_pdf(
     finally:
         doc.close()
 
-    use_gs = gs_mode == "on" or (gs_mode == "auto" and preset != "lossless")
+    use_gs = gs_mode == "on" or (
+        gs_mode == "auto"
+        and preset != "lossless"
+        and not _is_jbig2_or_mrc_dominant(src, password)
+    )
 
     if dry_run:
         return CompressResult(

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections import Counter
+
 import pymupdf
 
 from pdftoc.errors import ValidationError
+from pdftoc.extract import entry_noise_ratio
 from pdftoc.models import TocDocument, TocEntry, ValidationIssue
 from pdftoc.textutil import normalize_title
 
@@ -32,6 +35,7 @@ def validate_entries(
     prev_level = 0
     prev_page: int | None = None
     seen_page_titles: set[tuple[int, str]] = set()
+    title_counts: Counter[str] = Counter()
     for entry in entries:
         where = f"line {entry.line_no}: " if entry.line_no else ""
         if not entry.title.strip():
@@ -70,6 +74,7 @@ def validate_entries(
             )
         norm_title = normalize_title(entry.title)
         if norm_title:
+            title_counts[norm_title] += 1
             dup_key = (entry.page, norm_title)
             if dup_key in seen_page_titles:
                 issues.append(
@@ -106,6 +111,25 @@ def validate_entries(
                 f"unusually high TOC entry count ({len(entries)} entries for {page_count} pages); check for heading extraction noise",
             )
         )
+
+    # Quality checks for repeated running headers and noisy/garbled OCR entries
+    if len(entries) >= 5:
+        repeated_entries = sum(c for c in title_counts.values() if c >= 3)
+        if repeated_entries >= 5 and (repeated_entries / len(entries)) >= 0.15:
+            issues.append(
+                ValidationIssue(
+                    "warning",
+                    f"high repeated-title ratio ({repeated_entries}/{len(entries)} entries repeat >=3 times); possible running-header noise",
+                )
+            )
+        noise_ratio = entry_noise_ratio(entries)
+        if noise_ratio >= 0.35:
+            issues.append(
+                ValidationIssue(
+                    "warning",
+                    f"high noisy/garbled title ratio ({noise_ratio:.0%} of {len(entries)} entries); check OCR quality",
+                )
+            )
 
     if strict:
         for issue in issues:
